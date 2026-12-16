@@ -15,9 +15,11 @@ SaveImage — it is model-agnostic (works on any image, not just Anima output):
     ResShiftLoader ───────┘
 
 The student (~478 MB, ema-only safetensors) auto-downloads from the public
-sorryhyun/Distilled-ResShift-4x (×4) or -2x (×2) HF repo per the selected scale; the
-vq-f4 VQGAN (~211 MB) auto-downloads from the upstream ResShift v1.0 GitHub release.
-Both land in ComfyUI/models/resshift/.
+sorryhyun/Distilled-ResShift-4x (×4) or -2x (×2) HF repo per the selected scale. At ×2 the
+VQGAN is the trained ×2 decoder (res_decoder_*.safetensors, ~211 MB, from the -2x repo: the
+released encoder, a finetuned decoder that also reads the LR); at ×4, or with
+decoder=released, it is the released vq-f4 VQGAN (~211 MB) from the upstream ResShift v1.0
+GitHub release. All land in ComfyUI/models/resshift/.
 """
 import os
 import shutil
@@ -48,6 +50,13 @@ _STUDENTS = {
     "x2": {"repo": "sorryhyun/Distilled-ResShift-2x", "file": "rsd_student_18k.safetensors"},
 }
 _STUDENT_FILES = {spec["file"] for spec in _STUDENTS.values()}
+
+# The trained decoders, one per scale that has one: the whole vq-f4 VQGAN (released encoder
+# and quantizer) with a finetuned decoder that also reads the LR (decoder.lr_in.*), fp32.
+_DECODERS = {
+    "x2": {"repo": "sorryhyun/Distilled-ResShift-2x", "file": "res_decoder_261216.safetensors"},
+}
+_DECODER_CHOICES = ["trained", "released"]
 _SCALES = list(_STUDENTS)  # dropdown order: ["x4", "x2"]
 
 # The vq-f4 autoencoder is a ResShift v1.0 GitHub release asset (NOT on HF Hub).
@@ -60,18 +69,22 @@ _VQGAN_FILE = "autoencoder_vq_f4.pth"
 _AUTODL_ENTRY = "(auto-download)"
 
 
-def _download_student(scale) -> str:
-    """Fetch the ema-only student safetensors for `scale` into models/resshift/ (one-time)."""
-    spec = _STUDENTS[scale]
+def _hf_fetch(spec, size) -> str:
+    """Fetch spec['file'] from the HF repo spec['repo'] into models/resshift/ (one-time)."""
     dest = os.path.join(_RSD_DIR, spec["file"])
     if os.path.exists(dest):
         return dest
     from huggingface_hub import hf_hub_download
 
-    print(f"[ResShift] fetching {spec['repo']}/{spec['file']} -> {dest} (one-time, ~478 MB).")
+    print(f"[ResShift] fetching {spec['repo']}/{spec['file']} -> {dest} (one-time, {size}).")
     downloaded = hf_hub_download(repo_id=spec["repo"], filename=spec["file"])
     shutil.copyfile(downloaded, dest)
     return dest
+
+
+def _download_student(scale) -> str:
+    """Fetch the ema-only student safetensors for `scale` into models/resshift/ (one-time)."""
+    return _hf_fetch(_STUDENTS[scale], "~478 MB")
 
 
 def _ensure_vqgan() -> str:
@@ -152,7 +165,8 @@ class ResShiftLoader:
     @classmethod
     def INPUT_TYPES(cls):
         files = [f for f in folder_paths.get_filename_list("resshift")
-                 if f.lower().endswith(_CKPT_EXTS) and os.path.basename(f) != _VQGAN_FILE]
+                 if f.lower().endswith(_CKPT_EXTS) and os.path.basename(f) != _VQGAN_FILE
+                 and not os.path.basename(f).startswith("res_decoder_")]
         files.insert(0, _AUTODL_ENTRY)
         return {
             "required": {
@@ -165,7 +179,15 @@ class ResShiftLoader:
                 "dtype": (["bf16", "fp32"], {"default": "bf16",
                           "tooltip": "bf16 (default) matches training/eval: ~2x faster, ~half VRAM. "
                                      "fp32 is slower + 2x VRAM, use only to rule out a precision issue."}),
-            }
+            },
+            "optional": {
+                "decoder": (_DECODER_CHOICES, {"default": "trained",
+                            "tooltip": "x2 only (x4 always decodes with the released VQGAN). trained "
+                                       "(default) = the ×2 decoder finetuned on anime and fed the LR's "
+                                       "pixels (res_decoder_*.safetensors, auto-downloaded from the -2x "
+                                       "repo): finer lines and texture for the same student. released = "
+                                       "the upstream vq-f4 decoder."}),
+            },
         }
 
     RETURN_TYPES = ("RESSHIFT_MODEL",)
@@ -173,7 +195,7 @@ class ResShiftLoader:
     FUNCTION = "load"
     CATEGORY = "ResShift"
 
-    def load(self, scale, student_name, dtype):
+    def load(self, scale, student_name, dtype, decoder="trained"):
         if student_name == _AUTODL_ENTRY or "(auto-download)" in student_name:
             student_path = _download_student(scale)
         else:
@@ -187,7 +209,8 @@ class ResShiftLoader:
                 f"student checkpoint {student_name!r} not found under {_RSD_DIR}. "
                 f"Select the auto-download entry, or place a student .safetensors/.pth there."
             )
-        vqgan_path = _ensure_vqgan()
+        trained = decoder == "trained" and scale in _DECODERS
+        vqgan_path = _hf_fetch(_DECODERS[scale], "~211 MB") if trained else _ensure_vqgan()
 
         dt = _DTYPES[dtype]
         amp = dt == torch.bfloat16
@@ -213,8 +236,8 @@ class ResShiftLoader:
 
         patcher = comfy.model_patcher.ModelPatcher(bundle, load_device=load_device, offload_device=offload)
         print(f"[ResShift] loaded student ({noise_mode}/{student.noise_channels}ch, "
-              f"lq={cond_lq}) + vq-f4 "
-              f"VQGAN as {str(vq_dt).removeprefix('torch.')} (×{scale}, align={align}; ComfyUI-managed)")
+              f"lq={cond_lq}) + vq-f4 VQGAN "
+              f"({os.path.basename(vqgan_path)}{', reads the LR' if R.decoder_takes_lr(vqgan) else ''}) as {str(vq_dt).removeprefix('torch.')} (×{scale}, align={align}; ComfyUI-managed)")
         return (ResShiftModel(patcher, cfg, diff, scale, align, amp, cond_lq),)
 
 

@@ -230,17 +230,76 @@ def build_student(cfg, device, dtype=torch.float32, noise_mode="concat", noise_c
     return model.to(device, dtype).eval()
 
 
+class LRStem(nn.Module):
+    """The trained ×2 decoder's second input: the LR (B, 3, H/2, W/2) in [-1, 1] through two
+    convs, added to the decoder's features after its first upsample (where they have the
+    LR's side)."""
+
+    def __init__(self, out_ch, mid=128):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, mid, 3, padding=1)
+        self.conv2 = nn.Conv2d(mid, out_ch, 3, padding=1)
+
+    def forward(self, lr):
+        return self.conv2(torch.nn.functional.silu(self.conv1(lr)))
+
+
 def build_autoencoder(cfg, device, dtype=torch.float32):
+    """The vq-f4 VQGAN from cfg.autoencoder.ckpt_path: the released .pth, or a whole-VQGAN
+    .safetensors such as the trained ×2 decoder (res_decoder_*.safetensors: the released
+    encoder and quantizer, a finetuned decoder, and the LR stem as decoder.lr_in.*)."""
     ae = util_common.get_obj_from_str(cfg.autoencoder.target)(
         **_plain(cfg.autoencoder.params)
     )
-    sd = torch.load(cfg.autoencoder.ckpt_path, map_location="cpu")
-    sd = sd["state_dict"] if isinstance(sd, dict) and "state_dict" in sd else sd
-    ae.load_state_dict(_strip_module(sd), strict=False)
+    path = str(cfg.autoencoder.ckpt_path)
+    if path.endswith(".safetensors"):
+        from safetensors.torch import load_file
+        sd = load_file(path)
+        if "decoder.lr_in.conv1.weight" in sd:
+            d = ae.decoder
+            ch = d.up[d.num_resolutions - 1].upsample.conv.in_channels
+            d.lr_in = LRStem(ch, mid=sd["decoder.lr_in.conv1.weight"].shape[0])
+        ae.load_state_dict(sd, strict=True)
+    else:
+        sd = torch.load(path, map_location="cpu")
+        sd = sd["state_dict"] if isinstance(sd, dict) and "state_dict" in sd else sd
+        ae.load_state_dict(_strip_module(sd), strict=False)
     ae = ae.to(device, dtype).eval()
     for p in ae.parameters():
         p.requires_grad_(False)
     return ae
+
+
+def decoder_takes_lr(vqgan):
+    """Whether the VQGAN's decoder carries the LR stem (the trained ×2 decoder)."""
+    return hasattr(vqgan.decoder, "lr_in")
+
+
+def decode(vqgan, z, lr=None):
+    """decode(z) without quantisation. A decoder with the LR stem also reads `lr`, the LR in
+    [-1, 1] at half the output's side (twice the latent's); the released decoder ignores it."""
+    if not decoder_takes_lr(vqgan):
+        return vqgan.decode(z, force_not_quantize=True)
+    d = vqgan.decoder
+    h = d.conv_in(vqgan.post_quant_conv(z))
+    h = d.mid.block_1(h, None)
+    h = d.mid.attn_1(h)
+    h = d.mid.block_2(h, None)
+    top = d.num_resolutions - 1
+    for i in reversed(range(d.num_resolutions)):
+        for b in range(d.num_res_blocks[i] + 1):
+            h = d.up[i].block[b](h, None)
+            if len(d.up[i].attn) > 0:
+                h = d.up[i].attn[b](h)
+        if i != 0:
+            h = d.up[i].upsample(h)
+            if i == top:
+                if lr is None or lr.shape[-2:] != h.shape[-2:]:
+                    raise ValueError(
+                        f"this decoder takes the LR at {tuple(h.shape[-2:])} (twice the "
+                        f"latent's side), got {None if lr is None else tuple(lr.shape[-2:])}")
+                h = h + d.lr_in(lr.to(h.dtype))
+    return d.conv_out(torch.nn.functional.silu(d.norm_out(h)))
 
 
 def build_diffusion(cfg):
@@ -373,7 +432,7 @@ def count_tiles(H, W, chop, overlap):
 
 @torch.no_grad()
 def _sample_tile(cfg, diff, vqgan, student, hr_t, align, device, amp, generator,
-                 zT_noise=None, eps_noise=None, cond_mode="latent"):
+                 zT_noise=None, eps_noise=None, cond_mode="latent", lr_t=None):
     """One tile: reflect-pad to `align`, encode → 1-step student → decode → crop back.
     In/out (1,3,H,W) in [-1,1]. Heavy matmuls under bf16 autocast when `amp`; the VQGAN
     runs in its native (fp16 or fp32) dtype OUTSIDE autocast so GroupNorm activations
@@ -381,12 +440,17 @@ def _sample_tile(cfg, diff, vqgan, student, hr_t, align, device, amp, generator,
 
     `zT_noise`/`eps_noise` (latent-shaped, matching z_y): a precomputed noise slice from
     the shared full-image field (see `upscale`), so overlapping tiles draw IDENTICAL noise
-    and the overlap-average is seam-free. None = the original independent per-tile draw."""
+    and the overlap-average is seam-free. None = the original independent per-tile draw.
+
+    `lr_t` (a decoder with the LR stem): the tile's LR at half its side, reflect-padded by
+    half the tile's pad."""
     import torch.nn.functional as F
     h, w = hr_t.shape[2:]
     ph, pw = (-h) % align, (-w) % align
     if ph or pw:
         hr_t = F.pad(hr_t, (0, pw, 0, ph), mode="reflect")
+        if lr_t is not None:
+            lr_t = F.pad(lr_t, (0, pw // 2, 0, ph // 2), mode="reflect")
     ctx = torch.autocast("cuda", dtype=torch.bfloat16) if amp else nullcontext()
     vdt = next(vqgan.parameters()).dtype
     z_y = vqgan.encode(hr_t.to(vdt)) * cfg.diffusion.params.scale_factor
@@ -404,7 +468,7 @@ def _sample_tile(cfg, diff, vqgan, student, hr_t, align, device, amp, generator,
     c_y = make_cond_lq(hr_t, z_y, cond_mode)
     with ctx:
         z0 = predict_x0(diff, student, z_T, c_y, tT, eps)
-    img = vqgan.decode(z0.to(vdt), force_not_quantize=True).clamp(-1, 1)
+    img = decode(vqgan, z0.to(vdt), lr_t).clamp(-1, 1)
     return img[:, :, :h, :w].float()
 
 
@@ -422,12 +486,29 @@ def upscale(cfg, diff, vqgan, student, lr_m1p1, device, scale, align,
     flat regions. Instead we draw ONE full-image latent noise field per source and slice
     each tile's noise from it by latent position, so overlapping tiles read IDENTICAL
     noise → seam-free. A few MB (latent-res), quality-neutral, marginally cheaper than
-    per-tile. Only the tiled path uses it (a single un-tiled tile has no seam)."""
+    per-tile. Only the tiled path uses it (a single un-tiled tile has no seam).
+
+    A decoder with the LR stem (the trained ×2 decoder) also reads each tile's LR, sliced at
+    half the tile's box; an odd LR side is reflect-padded by one pixel first and the output
+    cropped back."""
     import torch.nn.functional as F
     gen = None
     if seed is not None:
         gen = torch.Generator(device=device).manual_seed(int(seed))
     up = F.interpolate(lr_m1p1, scale_factor=scale, mode="bicubic", align_corners=False)
+    lr_img = crop_hw = None
+    if decoder_takes_lr(vqgan):
+        if scale != 2:
+            raise ValueError(f"the trained decoder is ×2 only (scale {scale})")
+        if (chop % 4) or (overlap % 4):
+            raise ValueError(f"tiling with the trained decoder needs chop and overlap "
+                             f"divisible by 4 (got {chop}, {overlap})")
+        lr_img = lr_m1p1
+        lh, lw = lr_img.shape[2:]
+        if lh % 2 or lw % 2:
+            crop_hw = up.shape[2:]
+            lr_img = F.pad(lr_img, (0, lw % 2, 0, lh % 2), mode="reflect")
+            up = F.pad(up, (0, 2 * (lw % 2), 0, 2 * (lh % 2)), mode="reflect")
     H, W = up.shape[2:]
     if H > chop or W > chop:
         spliter = ImageSpliterTh(up, chop, stride=chop - overlap, sf=1, extra_bs=tile_batch)
@@ -442,7 +523,10 @@ def upscale(cfg, diff, vqgan, student, lr_m1p1, device, scale, align,
             g_eps = torch.randn(1, student.noise_channels, hl, wl, device=device, generator=gen)
             lt = chop // f                            # per-tile latent size
         for pch, info in spliter:
-            zt_noise = eps_noise = None
+            zt_noise = eps_noise = lr_t = None
+            if lr_img is not None:
+                lr_t = torch.cat([lr_img[:, :, h0 // 2:h1 // 2, w0 // 2:w1 // 2]
+                                  for (h0, h1, w0, w1) in info], dim=0)
             if shared_noise:
                 zt_noise = torch.cat([g_zT[:, :, h0 // f:h0 // f + lt, w0 // f:w0 // f + lt]
                                       for (h0, _, w0, _) in info], dim=0)
@@ -450,13 +534,15 @@ def upscale(cfg, diff, vqgan, student, lr_m1p1, device, scale, align,
                                        for (h0, _, w0, _) in info], dim=0)
             spliter.update(_sample_tile(cfg, diff, vqgan, student, pch, align, device, amp, gen,
                                         zT_noise=zt_noise, eps_noise=eps_noise,
-                                        cond_mode=cond_mode), info)
+                                        cond_mode=cond_mode, lr_t=lr_t), info)
             if progress is not None:
                 progress()
         img = spliter.gather()
     else:
         img = _sample_tile(cfg, diff, vqgan, student, up, align, device, amp, gen,
-                           cond_mode=cond_mode)
+                           cond_mode=cond_mode, lr_t=lr_img)
         if progress is not None:
             progress()
+    if crop_hw is not None:
+        img = img[:, :, :crop_hw[0], :crop_hw[1]]
     return img.clamp(-1, 1)
