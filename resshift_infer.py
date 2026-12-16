@@ -119,12 +119,20 @@ class StochasticUNet(UNetModelSwin):
       - "add": a separate zero-init conv maps ε to the post-conv width and is ADDED after
         input_blocks[0]. Kept for older "add"-trained checkpoints.
 
+    `lq_extra` (cond_lq latent+lr): the first conv takes that many more planes after
+    [latent, lq], in front of the noise planes (the LR pixel-unshuffled by 2, see
+    make_cond_lq).
+
     forward(x, timesteps, lq, eps): injects ε per `noise_mode`. Inference-only — the
     training-side encode_features / grad-checkpointing were dropped.
     """
 
-    def __init__(self, *args, noise_mode="concat", noise_channels=None, **kwargs):
+    def __init__(self, *args, noise_mode="concat", noise_channels=None, lq_extra=0, **kwargs):
         super().__init__(*args, **kwargs)
+        if lq_extra:
+            c = self.input_blocks[0][0]
+            self.input_blocks[0][0] = nn.Conv2d(c.in_channels + lq_extra, c.out_channels,
+                                                c.kernel_size, padding=c.padding)
         self.noise_mode = noise_mode
         self.noise_channels = noise_channels if noise_channels is not None \
             else (1 if noise_mode == "concat" else 3)
@@ -185,7 +193,15 @@ def predict_x0(diff, model, z_t, c_y, t, eps=None):
     return model(diff._scale_input(z_t, t), t, lq=c_y, eps=eps)
 
 
-def make_cond_lq(lq_img, z_y, mode="latent"):
+LR_UNSHUFFLE = 2
+
+
+def lq_extra_planes(mode):
+    """First-conv planes a cond mode adds past [latent, lq]: 12 for latent+lr, else 0."""
+    return 3 * LR_UNSHUFFLE ** 2 if mode == "latent+lr" else 0
+
+
+def make_cond_lq(lq_img, z_y, mode="latent", lr=None):
     """Build the tensor fed to the UNet's `lq` conditioning input.
 
     `lq` is NOT the residual-shift base — that's `z_y`, the VQ latent of the upsampled
@@ -199,8 +215,11 @@ def make_cond_lq(lq_img, z_y, mode="latent"):
                  2026-07-11 inherit it and the released prior actually transfers.
       "latent" — the VQ latent itself. Off-manifold for pixel-trained weights (x0 MSE
                  degrades 0.004 -> 1.50 at t=14 and output comes out neon green), but
-                 correct for the x4 12k student and the whole x2 line, which were both
-                 distilled under it and are therefore self-consistent.
+                 correct for the x4 12k student and the x2 students up to
+                 rsd_student_18k, which were distilled under it.
+      "latent+lr" — z_y with the LR (`lr`, in [-1,1] at half the output's side)
+                 pixel-unshuffled by 2 beside it: 15 planes at the latent's side
+                 (rsd_student_12k_v2 and later ×2 students).
 
     The mode travels in the checkpoint metadata; default "latent" so pre-2026-07-11
     students that carry no `cond_lq` key keep their original behaviour.
@@ -210,8 +229,17 @@ def make_cond_lq(lq_img, z_y, mode="latent"):
     """
     if mode == "latent":
         return z_y
+    if mode == "latent+lr":
+        import torch.nn.functional as F
+        if lr is None:
+            raise ValueError("cond_lq 'latent+lr' needs the LR at half the output's side")
+        planes = F.pixel_unshuffle(lr.to(z_y.dtype), LR_UNSHUFFLE)
+        if planes.shape[-2:] != z_y.shape[-2:]:
+            raise ValueError(f"LR planes {tuple(planes.shape[-2:])} do not match the latent "
+                             f"{tuple(z_y.shape[-2:])}: the LR must be half the output's side")
+        return torch.cat([z_y, planes], dim=1)
     if mode != "pixel":
-        raise ValueError(f"cond_lq mode must be 'pixel' or 'latent', got {mode!r}")
+        raise ValueError(f"cond_lq mode must be 'pixel', 'latent' or 'latent+lr', got {mode!r}")
     import torch.nn.functional as F
     return F.interpolate(
         lq_img.float(), size=z_y.shape[-2:], mode="bicubic", align_corners=False,
@@ -224,9 +252,11 @@ def _unet_params(cfg):
     return _plain(cfg.model.params)
 
 
-def build_student(cfg, device, dtype=torch.float32, noise_mode="concat", noise_channels=None):
+def build_student(cfg, device, dtype=torch.float32, noise_mode="concat", noise_channels=None,
+                  lq_extra=0):
     """Random-init StochasticUNet (the caller load_state_dict's the released ckpt over it)."""
-    model = StochasticUNet(noise_mode=noise_mode, noise_channels=noise_channels, **_unet_params(cfg))
+    model = StochasticUNet(noise_mode=noise_mode, noise_channels=noise_channels,
+                           lq_extra=lq_extra, **_unet_params(cfg))
     return model.to(device, dtype).eval()
 
 
@@ -442,8 +472,8 @@ def _sample_tile(cfg, diff, vqgan, student, hr_t, align, device, amp, generator,
     the shared full-image field (see `upscale`), so overlapping tiles draw IDENTICAL noise
     and the overlap-average is seam-free. None = the original independent per-tile draw.
 
-    `lr_t` (a decoder with the LR stem): the tile's LR at half its side, reflect-padded by
-    half the tile's pad."""
+    `lr_t` (a decoder with the LR stem, or a latent+lr student): the tile's LR at half its
+    side, reflect-padded by half the tile's pad."""
     import torch.nn.functional as F
     h, w = hr_t.shape[2:]
     ph, pw = (-h) % align, (-w) % align
@@ -465,10 +495,10 @@ def _sample_tile(cfg, diff, vqgan, student, hr_t, align, device, amp, generator,
     tT = torch.full((z_y.shape[0],), diff.num_timesteps - 1, device=device, dtype=torch.long)
     # `lq` conditioning is NOT the residual base z_y — the convention travels in the ckpt
     # meta (see make_cond_lq). hr_t is the padded tile, matching what z_y was encoded from.
-    c_y = make_cond_lq(hr_t, z_y, cond_mode)
+    c_y = make_cond_lq(hr_t, z_y, cond_mode, lr_t)
     with ctx:
         z0 = predict_x0(diff, student, z_T, c_y, tT, eps)
-    img = decode(vqgan, z0.to(vdt), lr_t).clamp(-1, 1)
+    img = decode(vqgan, z0.to(vdt), lr_t if decoder_takes_lr(vqgan) else None).clamp(-1, 1)
     return img[:, :, :h, :w].float()
 
 
@@ -488,8 +518,8 @@ def upscale(cfg, diff, vqgan, student, lr_m1p1, device, scale, align,
     noise → seam-free. A few MB (latent-res), quality-neutral, marginally cheaper than
     per-tile. Only the tiled path uses it (a single un-tiled tile has no seam).
 
-    A decoder with the LR stem (the trained ×2 decoder) also reads each tile's LR, sliced at
-    half the tile's box; an odd LR side is reflect-padded by one pixel first and the output
+    A decoder with the LR stem (the trained ×2 decoder) and a latent+lr student also read
+    each tile's LR, sliced at half the tile's box; an odd LR side is reflect-padded by one pixel first and the output
     cropped back."""
     import torch.nn.functional as F
     gen = None
@@ -497,11 +527,11 @@ def upscale(cfg, diff, vqgan, student, lr_m1p1, device, scale, align,
         gen = torch.Generator(device=device).manual_seed(int(seed))
     up = F.interpolate(lr_m1p1, scale_factor=scale, mode="bicubic", align_corners=False)
     lr_img = crop_hw = None
-    if decoder_takes_lr(vqgan):
+    if decoder_takes_lr(vqgan) or cond_mode == "latent+lr":
         if scale != 2:
-            raise ValueError(f"the trained decoder is ×2 only (scale {scale})")
+            raise ValueError(f"the trained decoder and latent+lr students are ×2 only (scale {scale})")
         if (chop % 4) or (overlap % 4):
-            raise ValueError(f"tiling with the trained decoder needs chop and overlap "
+            raise ValueError(f"tiling with the LR needs chop and overlap "
                              f"divisible by 4 (got {chop}, {overlap})")
         lr_img = lr_m1p1
         lh, lw = lr_img.shape[2:]

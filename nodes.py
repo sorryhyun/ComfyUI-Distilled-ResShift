@@ -15,7 +15,8 @@ SaveImage — it is model-agnostic (works on any image, not just Anima output):
     ResShiftLoader ───────┘
 
 The student (~478 MB, ema-only safetensors) auto-downloads from the public
-sorryhyun/Distilled-ResShift-4x (×4) or -2x (×2) HF repo per the selected scale. At ×2 the
+sorryhyun/Distilled-ResShift-4x (×4) or -2x (×2) HF repo per the selected scale (×2:
+rsd_student_12k_v2, which also reads the LR's pixels). At ×2 the
 VQGAN is the trained ×2 decoder (res_decoder_*.safetensors, ~211 MB, from the -2x repo: the
 released encoder, a finetuned decoder that also reads the LR); at ×4, or with
 decoder=released, it is the released vq-f4 VQGAN (~211 MB) from the upstream ResShift v1.0
@@ -47,9 +48,14 @@ _CKPT_EXTS = (".safetensors", ".pth", ".pt", ".ckpt", ".bin")
 # difference is the diffusion sf (see resshift_infer.CONFIGS).
 _STUDENTS = {
     "x4": {"repo": "sorryhyun/Distilled-ResShift-4x", "file": "rsd_student_final.safetensors"},
-    "x2": {"repo": "sorryhyun/Distilled-ResShift-2x", "file": "rsd_student_18k.safetensors"},
+    "x2": {"repo": "sorryhyun/Distilled-ResShift-2x", "file": "rsd_student_12k_v2.safetensors"},
 }
-_STUDENT_FILES = {spec["file"] for spec in _STUDENTS.values()}
+# Every student file on the repos, so a saved workflow that names one fetches that file. The
+# x2 default from 0.6.0 is rsd_student_12k_v2 (conditioned on the LR's pixels too, cond_lq
+# latent+lr); rsd_student_18k was the default up to 0.5.0.
+_KNOWN_STUDENTS = {spec["file"]: spec for spec in _STUDENTS.values()}
+for _f in ("rsd_student_18k.safetensors", "rsd_student_2k.safetensors"):
+    _KNOWN_STUDENTS[_f] = {"repo": "sorryhyun/Distilled-ResShift-2x", "file": _f}
 
 # The trained decoders, one per scale that has one: the whole vq-f4 VQGAN (released encoder
 # and quantizer) with a finetuned decoder that also reads the LR (decoder.lr_in.*), fp32.
@@ -201,9 +207,9 @@ class ResShiftLoader:
         else:
             student_path = folder_paths.get_full_path("resshift", student_name)
             # A saved workflow may store a known student's filename that isn't local yet
-            # (e.g. after a cache wipe) — fetch the scale's student to keep it valid.
-            if (student_path is None or not os.path.exists(student_path)) and student_name in _STUDENT_FILES:
-                student_path = _download_student(scale)
+            # (e.g. after a cache wipe) — fetch that file to keep it valid.
+            if (student_path is None or not os.path.exists(student_path)) and student_name in _KNOWN_STUDENTS:
+                student_path = _hf_fetch(_KNOWN_STUDENTS[student_name], "~478 MB")
         if student_path is None or not os.path.exists(student_path):
             raise FileNotFoundError(
                 f"student checkpoint {student_name!r} not found under {_RSD_DIR}. "
@@ -223,12 +229,16 @@ class ResShiftLoader:
         align = R.swin_align(cfg)
 
         sd, noise_mode, noise_channels, cond_lq = _read_student(student_path)
+        if cond_lq == "latent+lr" and scale != 2:
+            raise ValueError(f"{os.path.basename(student_path)} is a ×2 student (it reads the LR "
+                             f"at half the output's side); set scale to x2")
         # Student weights stay fp32 and run under bf16 autocast (matches infer.py); the
         # VQGAN runs natively in fp16, outside autocast, so its full-res GroupNorm
         # activations (the VRAM peak) stay 16-bit. fp16 over bf16: same speed, ~8x closer
         # to fp32 (activations peak ~2.1e3, far inside fp16 range). fp32 mode: both fp32.
         student = R.build_student(cfg, offload, dtype=torch.float32,
-                                  noise_mode=noise_mode, noise_channels=noise_channels)
+                                  noise_mode=noise_mode, noise_channels=noise_channels,
+                                  lq_extra=R.lq_extra_planes(cond_lq))
         R.load_student_weights(student, sd)
         vq_dt = torch.float16 if amp else dt
         vqgan = R.build_autoencoder(cfg, offload, dtype=vq_dt)
