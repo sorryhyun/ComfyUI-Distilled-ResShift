@@ -18,7 +18,7 @@ ResShiftLoader ───┘
 
 ## ×2 from 0.6.0: `rsd_student_12k_v2`
 
-![lace on a wing, ×2: released | original | 12k v2](https://huggingface.co/sorryhyun/Distilled-ResShift-2x/resolve/main/assets/compare_07_lace.png)
+![lace on a wing, ×2: previous | original | 12k v2](https://huggingface.co/sorryhyun/Distilled-ResShift-2x/resolve/main/assets/compare_07_lace.png)
 
 ×2 lace crop (2× zoom): left, the first ×2 release (`rsd_student_2k` with the released
 vq-f4 decoder); middle, the original; right, `rsd_student_12k_v2` with the trained decoder
