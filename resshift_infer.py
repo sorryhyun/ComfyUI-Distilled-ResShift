@@ -291,7 +291,7 @@ def build_autoencoder(cfg, device, dtype=torch.float32):
             d.lr_in = LRStem(ch, mid=sd["decoder.lr_in.conv1.weight"].shape[0])
         ae.load_state_dict(sd, strict=True)
     else:
-        sd = torch.load(path, map_location="cpu")
+        sd = torch.load(path, map_location="cpu", weights_only=True)
         sd = sd["state_dict"] if isinstance(sd, dict) and "state_dict" in sd else sd
         ae.load_state_dict(_strip_module(sd), strict=False)
     ae = ae.to(device, dtype).eval()

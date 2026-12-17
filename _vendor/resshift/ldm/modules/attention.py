@@ -17,8 +17,7 @@ except:
     XFORMERS_IS_AVAILBLE = False
 
 # CrossAttn precision handling
-import os
-_ATTN_PRECISION = os.environ.get("ATTN_PRECISION", "fp32")
+_ATTN_PRECISION = "fp32"
 
 def exists(val):
     return val is not None

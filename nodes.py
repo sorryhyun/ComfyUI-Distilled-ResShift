@@ -129,7 +129,7 @@ def _read_student(path):
         nc = meta.get("noise_channels")
         return (sd, noise_mode, (int(nc) if nc is not None else None),
                 meta.get("cond_lq", "latent"))
-    blob = torch.load(path, map_location="cpu")
+    blob = torch.load(path, map_location="cpu", weights_only=True)
     if isinstance(blob, dict) and "ema" in blob:
         return (blob["ema"], blob.get("noise_mode", "concat"), blob.get("noise_channels"),
                 blob.get("cond_lq", "latent"))
